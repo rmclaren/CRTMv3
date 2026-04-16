@@ -17,7 +17,8 @@ MODULE ODPS_AtmAbsorption
   ! Environment setup
   ! -----------------
   ! Module use
-  USE Type_Kinds,               ONLY: fp
+  USE Type_Kinds,               ONLY: fp, Single
+  USE Message_Handler,          ONLY: WARNING, Display_Message
   USE CRTM_Parameters,          ONLY: ZERO, LIMIT_EXP, LIMIT_LOG
   USE CRTM_Atmosphere_Define,   ONLY: CRTM_Atmosphere_type
   USE CRTM_GeometryInfo_Define, ONLY: CRTM_GeometryInfo_type, &
@@ -55,6 +56,7 @@ MODULE ODPS_AtmAbsorption
   ! -----------------
   ! Maximum allowed layer optical depth
   REAL(fp), PARAMETER :: MAX_OD = 20.0_fp
+  REAL(fp), PARAMETER :: VALIDATION_TOLERANCE = 100.0_fp * EPSILON(1.0_fp)
 
 
   ! ------------------------------------------
@@ -153,6 +155,7 @@ CONTAINS
     REAL(fp) :: OD_tmp
     LOGICAL  :: OPTRAN
     INTEGER  :: j0, js
+    REAL(fp) :: OD_Reference(Predictor%n_Layers)
 
     ! ------
     ! Set up
@@ -196,16 +199,28 @@ CONTAINS
 
         ! ODPS algorithm
         j0 = TC%Pos_Index(j, ChannelIndex)
-        DO i = 1, np
-          js = j0+(i-1)*n_Layers-1
-          DO k = 1, n_Layers
-            OD(k) = OD(k) + TC%C(js+k)*Predictor%X(k, i, j)
-          END DO
-        END DO
+        !$ACC DATA COPYIN(TC%C, Predictor%X(:,:,j)) COPY(OD)
+        CALL ODPS_Accumulate_Component_OD( TC%C          , &
+                                           Predictor%X(:,:,j), &
+                                           j0            , &
+                                           np            , &
+                                           n_Layers      , &
+                                           OD              )
+        !$ACC END DATA
 
       END IF
 
     END DO Component_Loop
+
+    IF ( ODPS_GPU_Validation_Enabled() ) THEN
+      OD_Reference = ZERO
+      CALL ODPS_Accumulate_OD_Reference( TC           , &
+                                         ChannelIndex , &
+                                         Predictor    , &
+                                         n_Layers     , &
+                                         OD_Reference   )
+      CALL ODPS_Report_Validation( ChannelIndex, OD, OD_Reference )
+    END IF
 
     !------------------------------------------------------
     ! Compute optical path (level to space) profile
@@ -255,6 +270,146 @@ CONTAINS
 
   END SUBROUTINE ODPS_Compute_AtmAbsorption
 
+
+  SUBROUTINE ODPS_Accumulate_OD_Reference( &
+    TC           , &
+    ChannelIndex , &
+    Predictor    , &
+    n_Layers     , &
+    OD             )
+    TYPE(ODPS_type),           INTENT(IN)     :: TC
+    INTEGER,                   INTENT(IN)     :: ChannelIndex
+    TYPE(ODPS_Predictor_type), INTENT(IN OUT) :: Predictor
+    INTEGER,                   INTENT(IN)     :: n_Layers
+    REAL(fp),                  INTENT(IN OUT) :: OD(:)
+
+    INTEGER :: j
+    INTEGER :: np
+    INTEGER :: j0
+    LOGICAL :: OPTRAN
+
+    Component_Loop: DO j = 1, Predictor%n_Components
+      np = TC%n_Predictors(j, ChannelIndex)
+      IF ( np <= 0 ) CYCLE Component_Loop
+
+      IF ( Predictor%OPTRAN .AND. j == TC%OComponent_Index ) THEN
+        OPTRAN = TC%OSignificance(ChannelIndex) == SIGNIFICANCE_OPTRAN
+      ELSE
+        OPTRAN = .FALSE.
+      END IF
+
+      IF ( OPTRAN ) THEN
+        CALL Add_OPTRAN_wloOD( TC          , &
+                               ChannelIndex, &
+                               Predictor   , &
+                               OD            )
+      ELSE
+        j0 = TC%Pos_Index(j, ChannelIndex)
+        CALL ODPS_Accumulate_Component_OD_Reference( TC%C            , &
+                                                     Predictor%X(:,:,j), &
+                                                     j0              , &
+                                                     np              , &
+                                                     n_Layers        , &
+                                                     OD                )
+      END IF
+    END DO Component_Loop
+
+  END SUBROUTINE ODPS_Accumulate_OD_Reference
+
+
+  SUBROUTINE ODPS_Accumulate_Component_OD( &
+    C         , &
+    X_component, &
+    j0        , &
+    np        , &
+    n_Layers  , &
+    OD          )
+    REAL(Single), INTENT(IN) :: C(:)
+    REAL(fp), INTENT(IN)     :: X_component(:,:)
+    INTEGER , INTENT(IN)     :: j0
+    INTEGER , INTENT(IN)     :: np
+    INTEGER , INTENT(IN)     :: n_Layers
+    REAL(fp), INTENT(IN OUT) :: OD(:)
+
+    INTEGER :: i
+    INTEGER :: k
+    INTEGER :: js
+
+    DO i = 1, np
+      js = j0 + (i-1)*n_Layers - 1
+      !$ACC PARALLEL LOOP
+      DO k = 1, n_Layers
+        OD(k) = OD(k) + C(js+k) * X_component(k,i)
+      END DO
+    END DO
+
+  END SUBROUTINE ODPS_Accumulate_Component_OD
+
+
+  SUBROUTINE ODPS_Accumulate_Component_OD_Reference( &
+    C          , &
+    X_component, &
+    j0         , &
+    np         , &
+    n_Layers   , &
+    OD           )
+    REAL(Single), INTENT(IN)     :: C(:)
+    REAL(fp),     INTENT(IN)     :: X_component(:,:)
+    INTEGER,      INTENT(IN)     :: j0
+    INTEGER,      INTENT(IN)     :: np
+    INTEGER,      INTENT(IN)     :: n_Layers
+    REAL(fp),     INTENT(IN OUT) :: OD(:)
+
+    INTEGER :: i
+    INTEGER :: k
+    INTEGER :: js
+
+    DO i = 1, np
+      js = j0 + (i-1)*n_Layers - 1
+      DO k = 1, n_Layers
+        OD(k) = OD(k) + C(js+k) * X_component(k,i)
+      END DO
+    END DO
+
+  END SUBROUTINE ODPS_Accumulate_Component_OD_Reference
+
+
+  SUBROUTINE ODPS_Report_Validation( ChannelIndex, OD, OD_Reference )
+    INTEGER,  INTENT(IN) :: ChannelIndex
+    REAL(fp), INTENT(IN) :: OD(:)
+    REAL(fp), INTENT(IN) :: OD_Reference(:)
+
+    CHARACTER(*), PARAMETER :: ROUTINE_NAME = 'ODPS_Report_Validation'
+    CHARACTER(256) :: Message
+    REAL(fp) :: max_abs_diff
+
+    max_abs_diff = MAXVAL(ABS(OD - OD_Reference))
+    IF ( max_abs_diff > VALIDATION_TOLERANCE ) THEN
+      WRITE(Message,'("ODPS GPU validation mismatch for channel ",i0,": max |dOD|=",es12.5)') &
+            ChannelIndex, max_abs_diff
+      CALL Display_Message( ROUTINE_NAME, Message, WARNING )
+    END IF
+
+  END SUBROUTINE ODPS_Report_Validation
+
+
+  LOGICAL FUNCTION ODPS_GPU_Validation_Enabled()
+    LOGICAL, SAVE :: initialised = .FALSE.
+    LOGICAL, SAVE :: enabled = .FALSE.
+    CHARACTER(32) :: value
+
+    IF ( .NOT. initialised ) THEN
+      value = ''
+      CALL GET_ENVIRONMENT_VARIABLE('CRTM_VALIDATE_ABSORPTION_GPU', value)
+      enabled = LEN_TRIM(value) > 0 .AND. value(1:1) /= '0' .AND. &
+                value(1:1) /= 'F' .AND. value(1:1) /= 'f' .AND. &
+                value(1:1) /= 'N' .AND. value(1:1) /= 'n'
+      initialised = .TRUE.
+    END IF
+
+    ODPS_GPU_Validation_Enabled = enabled
+
+  END FUNCTION ODPS_GPU_Validation_Enabled
 !------------------------------------------------------------------------------
 !:sdoc+:
 !

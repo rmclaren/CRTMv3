@@ -56,6 +56,7 @@ MODULE ODAS_AtmAbsorption
   ! -----------------
   ! Module parameters
   ! -----------------
+  REAL(fp), PARAMETER :: VALIDATION_TOLERANCE = 100.0_fp * EPSILON(1.0_fp)
 
 
   ! ------------------------------------------
@@ -173,6 +174,8 @@ CONTAINS
     INTEGER  :: ic       ! the index of the coefficients
     REAL(fp) :: c        ! a coefficient
     INTEGER  :: n_Layers
+    TYPE(iVar_type) :: iVar_Reference
+    REAL(fp) :: Optical_Depth_Reference(Predictor%n_Layers)
 
 
     ! Set up
@@ -182,95 +185,278 @@ CONTAINS
     ! ...Initilise the optical depth
     AtmOptics%Optical_Depth = ZERO  !! *** DOES THIS MAKE ROUTINE ORDER DEPENDENT? ***
 
+    !$ACC DATA COPYIN(TC%Pre_Index(:,:,l), TC%Pos_Index(:,l), TC%Order(:,l), TC%C, Predictor%Ap, Predictor%X, Predictor%dA) &
+    !$ACC      COPY(iVar%b, iVar%LN_Chi, iVar%Chi, AtmOptics%Optical_Depth)
+    CALL ODAS_Accumulate_Optical_Depth( &
+           TC%Pre_Index(:,:,l)     , &
+           TC%Pos_Index(:,l)       , &
+           TC%Order(:,l)           , &
+           TC%C                    , &
+           Predictor%Ap            , &
+           Predictor%X             , &
+           Predictor%dA            , &
+           Predictor%n_Absorbers   , &
+           n_Layers                , &
+           iVar%b                  , &
+           iVar%LN_Chi             , &
+           iVar%Chi                , &
+           AtmOptics%Optical_Depth )
+    !$ACC END DATA
 
-    ! Loop over each absorber for optical depth calculation
-    Absorber_Loop: DO j = 1, Predictor%n_Absorbers
-
-
-      ! Check if there is any absorption for this
-      ! absorber/channel combination.
-      np = TC%Pre_Index(0,j,l)
-      IF ( np < 0 ) CYCLE Absorber_Loop
-
-
-      ! Compute the coefficients for use with the atmospheric predictors
-      !
-      ! For every atmospheric predictor, Pred(i), the coefficient
-      ! associated with it, b(i), at a particular absorber amount
-      ! level, k, is given by an N'th order polynomial,
-      !
-      !           __ N
-      !          \           np
-      !   b(i) =  > c(np,i).k
-      !          /__
-      !             np=0
-      !
-      ps = TC%Pos_Index(j,l)  ! starting position of the coefficient subset for given j and l
-      n_Orders = TC%Order(j,l)
-      ! ...Compute b(0)
-      ic_0 = ps
-      iVar%b(1:n_Layers,0,j) = TC%C(ic_0)
-      DO ic = 1, n_Orders
-        c = TC%C(ic_0 + ic)
-        DO k = 1, n_Layers
-          iVar%b(k,0,j) = iVar%b(k,0,j) + (c * Predictor%Ap(k, ic, j))
-        END DO
-      END DO
-
-
-      ! compute b(i) coefficients (i > 0)
-      ! Compute the logarithm of the absorption coefficient
-      !
-      ! The logarithm of the absorption coefficient, LN(chi), is
-      ! determined from the regression equation,
-      !
-      !                     __Iuse
-      !                    \
-      !   LN(chi) = b(0) +  > b(i).X(i)
-      !                    /__
-      !                       i=1
-      !
-      ! ...The b(0) contribution
-      iVar%LN_Chi(1:n_Layers, j) = iVar%b(1:n_Layers,0,j)
-      DO i = 1, np
-        ! ...b(i) term, i > 0
-        ic_0 = ps + i*(n_orders+1)
-        iVar%b(1:n_Layers,i,j) = TC%C(ic_0)
-        DO ic = 1, n_Orders
-          c = TC%C(ic_0 + ic)
-          DO k = 1, n_Layers
-            iVar%b(k,i,j) = iVar%b(k,i,j) + (c * Predictor%Ap(k, ic, j))
-          END DO
-        END DO
-        ! ...b(i) term contribution
-        ip = TC%Pre_Index(i,j,l)
-        DO k = 1, n_Layers
-          iVar%LN_Chi(k,j) = iVar%LN_Chi(k,j) + (iVar%b(k, i, j) * Predictor%X(k,ip))
-        END DO
-      END DO
-
-
-      ! Compute the optical depth profile
-      DO k = 1, n_Layers
-        ! ...Compute the absorption coefficient
-        IF( iVar%LN_Chi(k,j) > LIMIT_EXP ) THEN
-          iVar%Chi(k,j) = LIMIT_LOG
-        ELSE IF( iVar%LN_Chi(k,j) < -LIMIT_EXP ) THEN
-          iVar%Chi(k,j) = ZERO
-        ELSE
-          iVar%Chi(k,j) = EXP(iVar%LN_Chi(k,j))
-        ENDIF
-
-        AtmOptics%Optical_Depth(k) = AtmOptics%Optical_Depth(k) + (iVar%Chi(k,j) * Predictor%dA(k,j))
-      END DO
-
-    END DO Absorber_Loop
+    IF ( ODAS_GPU_Validation_Enabled() ) THEN
+      Optical_Depth_Reference = ZERO
+      CALL ODAS_Accumulate_Optical_Depth_Reference( &
+             TC%Pre_Index(:,:,l)         , &
+             TC%Pos_Index(:,l)           , &
+             TC%Order(:,l)               , &
+             TC%C                        , &
+             Predictor%Ap                , &
+             Predictor%X                 , &
+             Predictor%dA                , &
+             Predictor%n_Absorbers       , &
+             n_Layers                    , &
+             iVar_Reference%b            , &
+             iVar_Reference%LN_Chi       , &
+             iVar_Reference%Chi          , &
+             Optical_Depth_Reference     )
+      CALL ODAS_Report_Validation( ChannelIndex, AtmOptics%Optical_Depth, Optical_Depth_Reference )
+    END IF
 
 
     ! Scale the optical depth to nadir
     AtmOptics%Optical_Depth = AtmOptics%Optical_Depth / Predictor%Secant_Sensor_Zenith
 
   END SUBROUTINE ODAS_Compute_AtmAbsorption
+
+
+  SUBROUTINE ODAS_Accumulate_Optical_Depth( &
+    Pre_Index    , &
+    Pos_Index    , &
+    Order        , &
+    Coeff        , &
+    Ap           , &
+    X            , &
+    dA           , &
+    n_Absorbers  , &
+    n_Layers     , &
+    b            , &
+    LN_Chi       , &
+    Chi          , &
+    Optical_Depth  )
+    INTEGER , INTENT(IN)     :: Pre_Index(0:,:)
+    INTEGER , INTENT(IN)     :: Pos_Index(:)
+    INTEGER , INTENT(IN)     :: Order(:)
+    REAL(fp), INTENT(IN)     :: Coeff(:)
+    REAL(fp), INTENT(IN)     :: Ap(:,:,:)
+    REAL(fp), INTENT(IN)     :: X(:,:)
+    REAL(fp), INTENT(IN)     :: dA(:,:)
+    INTEGER , INTENT(IN)     :: n_Absorbers
+    INTEGER , INTENT(IN)     :: n_Layers
+    REAL(fp), INTENT(IN OUT) :: b(:,0:,:)
+    REAL(fp), INTENT(IN OUT) :: LN_Chi(:,:)
+    REAL(fp), INTENT(IN OUT) :: Chi(:,:)
+    REAL(fp), INTENT(IN OUT) :: Optical_Depth(:)
+
+    INTEGER  :: j
+    INTEGER  :: i, ip
+    INTEGER  :: np
+    INTEGER  :: ps
+    INTEGER  :: n_Orders
+    INTEGER  :: ic_0
+    INTEGER  :: ic
+    INTEGER  :: k
+    REAL(fp) :: coeff_k
+
+    Absorber_Loop: DO j = 1, n_Absorbers
+
+      np = Pre_Index(0,j)
+      IF ( np < 0 ) CYCLE Absorber_Loop
+
+      ps = Pos_Index(j)
+      n_Orders = Order(j)
+
+      ic_0 = ps
+      !$ACC PARALLEL LOOP
+      DO k = 1, n_Layers
+        b(k,0,j) = Coeff(ic_0)
+      END DO
+      DO ic = 1, n_Orders
+        coeff_k = Coeff(ic_0 + ic)
+        !$ACC PARALLEL LOOP
+        DO k = 1, n_Layers
+          b(k,0,j) = b(k,0,j) + (coeff_k * Ap(k, ic, j))
+        END DO
+      END DO
+
+      !$ACC PARALLEL LOOP
+      DO k = 1, n_Layers
+        LN_Chi(k,j) = b(k,0,j)
+      END DO
+      DO i = 1, np
+        ic_0 = ps + i*(n_Orders+1)
+        !$ACC PARALLEL LOOP
+        DO k = 1, n_Layers
+          b(k,i,j) = Coeff(ic_0)
+        END DO
+        DO ic = 1, n_Orders
+          coeff_k = Coeff(ic_0 + ic)
+          !$ACC PARALLEL LOOP
+          DO k = 1, n_Layers
+            b(k,i,j) = b(k,i,j) + (coeff_k * Ap(k, ic, j))
+          END DO
+        END DO
+        ip = Pre_Index(i,j)
+        !$ACC PARALLEL LOOP
+        DO k = 1, n_Layers
+          LN_Chi(k,j) = LN_Chi(k,j) + (b(k, i, j) * X(k,ip))
+        END DO
+      END DO
+
+      !$ACC PARALLEL LOOP
+      DO k = 1, n_Layers
+        IF( LN_Chi(k,j) > LIMIT_EXP ) THEN
+          Chi(k,j) = LIMIT_LOG
+        ELSE IF( LN_Chi(k,j) < -LIMIT_EXP ) THEN
+          Chi(k,j) = ZERO
+        ELSE
+          Chi(k,j) = EXP(LN_Chi(k,j))
+        ENDIF
+
+        Optical_Depth(k) = Optical_Depth(k) + (Chi(k,j) * dA(k,j))
+      END DO
+
+    END DO Absorber_Loop
+
+  END SUBROUTINE ODAS_Accumulate_Optical_Depth
+
+
+  SUBROUTINE ODAS_Accumulate_Optical_Depth_Reference( &
+    Pre_Index    , &
+    Pos_Index    , &
+    Order        , &
+    Coeff        , &
+    Ap           , &
+    X            , &
+    dA           , &
+    n_Absorbers  , &
+    n_Layers     , &
+    b            , &
+    LN_Chi       , &
+    Chi          , &
+    Optical_Depth  )
+    INTEGER , INTENT(IN)     :: Pre_Index(0:,:)
+    INTEGER , INTENT(IN)     :: Pos_Index(:)
+    INTEGER , INTENT(IN)     :: Order(:)
+    REAL(fp), INTENT(IN)     :: Coeff(:)
+    REAL(fp), INTENT(IN)     :: Ap(:,:,:)
+    REAL(fp), INTENT(IN)     :: X(:,:)
+    REAL(fp), INTENT(IN)     :: dA(:,:)
+    INTEGER , INTENT(IN)     :: n_Absorbers
+    INTEGER , INTENT(IN)     :: n_Layers
+    REAL(fp), INTENT(IN OUT) :: b(:,0:,:)
+    REAL(fp), INTENT(IN OUT) :: LN_Chi(:,:)
+    REAL(fp), INTENT(IN OUT) :: Chi(:,:)
+    REAL(fp), INTENT(IN OUT) :: Optical_Depth(:)
+
+    INTEGER  :: j
+    INTEGER  :: i, ip
+    INTEGER  :: np
+    INTEGER  :: ps
+    INTEGER  :: n_Orders
+    INTEGER  :: ic_0
+    INTEGER  :: ic
+    INTEGER  :: k
+    REAL(fp) :: coeff_k
+
+    Absorber_Loop: DO j = 1, n_Absorbers
+      np = Pre_Index(0,j)
+      IF ( np < 0 ) CYCLE Absorber_Loop
+
+      ps = Pos_Index(j)
+      n_Orders = Order(j)
+
+      ic_0 = ps
+      DO k = 1, n_Layers
+        b(k,0,j) = Coeff(ic_0)
+      END DO
+      DO ic = 1, n_Orders
+        coeff_k = Coeff(ic_0 + ic)
+        DO k = 1, n_Layers
+          b(k,0,j) = b(k,0,j) + (coeff_k * Ap(k, ic, j))
+        END DO
+      END DO
+
+      DO k = 1, n_Layers
+        LN_Chi(k,j) = b(k,0,j)
+      END DO
+      DO i = 1, np
+        ic_0 = ps + i*(n_Orders+1)
+        DO k = 1, n_Layers
+          b(k,i,j) = Coeff(ic_0)
+        END DO
+        DO ic = 1, n_Orders
+          coeff_k = Coeff(ic_0 + ic)
+          DO k = 1, n_Layers
+            b(k,i,j) = b(k,i,j) + (coeff_k * Ap(k, ic, j))
+          END DO
+        END DO
+        ip = Pre_Index(i,j)
+        DO k = 1, n_Layers
+          LN_Chi(k,j) = LN_Chi(k,j) + (b(k, i, j) * X(k,ip))
+        END DO
+      END DO
+
+      DO k = 1, n_Layers
+        IF( LN_Chi(k,j) > LIMIT_EXP ) THEN
+          Chi(k,j) = LIMIT_LOG
+        ELSE IF( LN_Chi(k,j) < -LIMIT_EXP ) THEN
+          Chi(k,j) = ZERO
+        ELSE
+          Chi(k,j) = EXP(LN_Chi(k,j))
+        ENDIF
+        Optical_Depth(k) = Optical_Depth(k) + (Chi(k,j) * dA(k,j))
+      END DO
+    END DO Absorber_Loop
+
+  END SUBROUTINE ODAS_Accumulate_Optical_Depth_Reference
+
+
+  SUBROUTINE ODAS_Report_Validation( ChannelIndex, Optical_Depth, Optical_Depth_Reference )
+    INTEGER,  INTENT(IN) :: ChannelIndex
+    REAL(fp), INTENT(IN) :: Optical_Depth(:)
+    REAL(fp), INTENT(IN) :: Optical_Depth_Reference(:)
+
+    CHARACTER(*), PARAMETER :: ROUTINE_NAME = 'ODAS_Report_Validation'
+    CHARACTER(256) :: Message
+    REAL(fp) :: max_abs_diff
+
+    max_abs_diff = MAXVAL(ABS(Optical_Depth - Optical_Depth_Reference))
+    IF ( max_abs_diff > VALIDATION_TOLERANCE ) THEN
+      WRITE(Message,'("ODAS GPU validation mismatch for channel ",i0,": max |dOD|=",es12.5)') &
+            ChannelIndex, max_abs_diff
+      CALL Display_Message( ROUTINE_NAME, Message, WARNING )
+    END IF
+
+  END SUBROUTINE ODAS_Report_Validation
+
+
+  LOGICAL FUNCTION ODAS_GPU_Validation_Enabled()
+    LOGICAL, SAVE :: initialised = .FALSE.
+    LOGICAL, SAVE :: enabled = .FALSE.
+    CHARACTER(32) :: value
+
+    IF ( .NOT. initialised ) THEN
+      value = ''
+      CALL GET_ENVIRONMENT_VARIABLE('CRTM_VALIDATE_ABSORPTION_GPU', value)
+      enabled = LEN_TRIM(value) > 0 .AND. value(1:1) /= '0' .AND. &
+                value(1:1) /= 'F' .AND. value(1:1) /= 'f' .AND. &
+                value(1:1) /= 'N' .AND. value(1:1) /= 'n'
+      initialised = .TRUE.
+    END IF
+
+    ODAS_GPU_Validation_Enabled = enabled
+
+  END FUNCTION ODAS_GPU_Validation_Enabled
 
 
 !------------------------------------------------------------------------------

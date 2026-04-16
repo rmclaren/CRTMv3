@@ -112,6 +112,7 @@ list( APPEND crtm_src_files
       Coefficients/TauCoeff/ODZeeman/ODZeeman_TauCoeff.f90
       Coefficients/TauCoeff/TauCoeff_Define.f90
       CRTM_Adjoint_Module.f90
+      CRTM_Forward_Worker_Module.f90
       CRTM_Forward_Module.f90
       CRTM_K_Matrix_Module.f90
       CRTM_LifeCycle.f90
@@ -233,6 +234,21 @@ set(MODULE_DIR module/${PROJECT_NAME}/${CMAKE_Fortran_COMPILER_ID}/${CMAKE_Fortr
 
 # Build the library
 add_library(${PROJECT_NAME} ${LIBRARY_TYPE} ${crtm_src_files})
+
+if(CRTM_ENABLE_NVIDIA_GPU)
+  if(NOT CMAKE_Fortran_COMPILER_ID STREQUAL "NVHPC" AND NOT CMAKE_Fortran_COMPILER_ID STREQUAL "PGI")
+    message(FATAL_ERROR "CRTM_ENABLE_NVIDIA_GPU requires the NVHPC/PGI Fortran compiler (e.g. nvfortran). Current compiler ID: ${CMAKE_Fortran_COMPILER_ID}")
+  endif()
+
+  target_compile_options(${PROJECT_NAME} PUBLIC
+    -acc
+    "-gpu=${CRTM_NVIDIA_GPU_ARCH}"
+    -Minfo=accel)
+  target_link_options(${PROJECT_NAME} PUBLIC
+    -acc
+    "-gpu=${CRTM_NVIDIA_GPU_ARCH}")
+  target_compile_definitions(${PROJECT_NAME} PUBLIC CRTM_ENABLE_NVIDIA_GPU=1)
+endif()
 
 # Link dependencies
 target_link_libraries(${PROJECT_NAME} PUBLIC OpenMP::OpenMP_Fortran)
